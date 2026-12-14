@@ -1,8 +1,37 @@
 // 설명: 주간 업데이트 관련 API 및 2주 비교/미완료 항목 자동 이관 서비스
 
 import { supabase } from '@/lib/supabase';
+import { useAuthStore } from '@/stores/authStore';
 import { WeeklyUpdate, WeeklyUpdateInput, Task } from '@/types';
 import { startOfWeek, endOfWeek, format, subDays, addDays, parseISO } from 'date-fns';
+
+// 설명: 외래키(user_profiles) 제약조건 오류를 방지하기 위해 실제 DB에 존재하는 사용자 프로필 ID만 안전하게 반환합니다
+const getVerifiedProfileId = async (): Promise<string | null> => {
+  // 설명: 1차로 인증 스토어에 로드된 프로필 ID가 있으면 즉시 사용합니다
+  const storeProfileId = useAuthStore.getState().userProfile?.id;
+  if (storeProfileId) {
+    return storeProfileId;
+  }
+
+  // 설명: 스토어에 프로필이 비어 있는 경우 현재 인증 사용자와 user_profiles 행 존재 여부를 직접 검증합니다
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user?.id) {
+    return null;
+  }
+
+  const { data: profile, error } = await supabase
+    .from('user_profiles')
+    .select('id')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  if (error) {
+    console.warn('사용자 프로필 검증 조회 실패:', error);
+    return null;
+  }
+
+  return profile?.id ?? null;
+};
 
 // 설명: 특정 주차의 주간 업데이트 가져오기 (모든 팀)
 export const getWeeklyUpdatesByWeek = async (
@@ -119,7 +148,8 @@ export const getUnclosedTasksFromPrevWeek = async (
 export const createWeeklyUpdate = async (
   input: WeeklyUpdateInput
 ): Promise<WeeklyUpdate> => {
-  const user = await supabase.auth.getUser();
+  // 설명: user_profiles에 실제로 존재하는 작성자 ID만 검증하여 가져옵니다
+  const verifiedProfileId = await getVerifiedProfileId();
   
   // 1. 이미 존재하는지 먼저 조회
   const existing = await getWeeklyUpdateByTeamAndWeek(input.team_id || null, input.week_start_date, input.project_id || null);
@@ -134,9 +164,10 @@ export const createWeeklyUpdate = async (
     notes: input.notes || '',
   };
 
-  if (user.data.user?.id) {
-    insertPayload.created_by = user.data.user.id;
-    insertPayload.last_updated_by = user.data.user.id;
+  // 설명: 검증된 프로필 ID가 있을 때만 created_by와 last_updated_by를 설정하여 외래키 오류를 방지합니다
+  if (verifiedProfileId) {
+    insertPayload.created_by = verifiedProfileId;
+    insertPayload.last_updated_by = verifiedProfileId;
   }
 
   const { data, error } = await supabase
@@ -168,13 +199,15 @@ export const updateWeeklyUpdate = async (
   updateId: string,
   updates: Partial<WeeklyUpdateInput>
 ): Promise<WeeklyUpdate> => {
-  const user = await supabase.auth.getUser();
+  // 설명: user_profiles에 실제로 존재하는 수정자 ID만 검증하여 가져옵니다
+  const verifiedProfileId = await getVerifiedProfileId();
   
   const updatePayload: any = {
     ...updates,
   };
-  if (user.data.user?.id) {
-    updatePayload.last_updated_by = user.data.user.id;
+  // 설명: 검증된 프로필 ID가 있을 때만 last_updated_by를 설정합니다
+  if (verifiedProfileId) {
+    updatePayload.last_updated_by = verifiedProfileId;
   }
 
   const { data, error } = await supabase

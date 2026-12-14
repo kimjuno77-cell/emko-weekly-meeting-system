@@ -89,8 +89,43 @@ function App() {
     );
   }
 
+  // 설명: 로그인은 되었으나 사용자 프로필(user_profiles)이 없는 계정은 메인 화면 진입을 차단하고 안내 화면을 표시합니다
+  if (!userProfile) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-900 via-sky-950 to-slate-900 px-4">
+        <div className="max-w-md w-full text-center bg-white/10 backdrop-blur-md p-8 rounded-2xl shadow-2xl border border-white/10">
+          <div className="inline-flex items-center justify-center w-16 h-16 bg-rose-500/20 rounded-full mb-4">
+            <span className="text-3xl">⚠️</span>
+          </div>
+          <h2 className="text-2xl font-bold text-white mb-2">사용자 프로필을 찾을 수 없습니다</h2>
+          <p className="mt-3 text-slate-300 text-sm leading-relaxed">
+            현재 로그인된 계정(<span className="font-semibold text-sky-400">{user.email}</span>)의 사용자 프로필 정보가 등록되어 있지 않거나 삭제되어 시스템을 이용할 수 없습니다.
+          </p>
+          <p className="mt-3 text-xs text-slate-400 leading-relaxed">
+            일시적인 네트워크 오류라면 아래 새로고침 버튼을 눌러 다시 시도해 주세요. 삭제되었거나 미등록된 계정이라면 로그아웃 후 정상 계정으로 다시 로그인해 주세요.
+          </p>
+          <div className="mt-6 space-y-2.5">
+            <button
+              onClick={() => window.location.reload()}
+              className="w-full py-2.5 px-4 bg-sky-500 hover:bg-sky-600 text-white font-medium rounded-lg transition"
+            >
+              다시 시도 (새로고침)
+            </button>
+            <button
+              onClick={() => useAuthStore.getState().signOut()}
+              className="w-full py-2.5 px-4 bg-white/10 hover:bg-white/20 text-white font-medium rounded-lg transition"
+            >
+              로그아웃 후 다른 계정으로 로그인
+            </button>
+          </div>
+        </div>
+        <ToastContainer />
+      </div>
+    );
+  }
+
   // 설명: 가입 승인 대기 중인 사용자는 전용 대기 화면 표시
-  if (userProfile && !userProfile.is_active) {
+  if (!userProfile.is_active) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-900 via-sky-950 to-slate-900 px-4">
         <div className="max-w-md w-full text-center bg-white/10 backdrop-blur-md p-8 rounded-2xl shadow-2xl border border-white/10">
