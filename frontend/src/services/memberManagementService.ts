@@ -205,9 +205,9 @@ export const memberManagementService = {
     return data as UserProfile[];
   },
   
-  // 7. 모든 팀 및 활성 프로젝트 목록 가져오기
+  // 7. 모든 활성 팀 및 활성 프로젝트 목록 가져오기
   async getTeamsAndProjects() {
-    const { data: teams, error: tError } = await supabase.from('teams').select('*').order('display_order');
+    const { data: teams, error: tError } = await supabase.from('teams').select('*').eq('is_active', true).order('display_order');
     if (tError) throw tError;
 
     const { data: projects, error: pError } = await supabase.from('projects').select('*').eq('status', 'active').order('display_order', { ascending: true }).order('name', { ascending: true });

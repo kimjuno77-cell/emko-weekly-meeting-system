@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
-import { getAllTeams, createTeam, updateTeam, deleteTeam } from '@/services/teamService';
+import { getAllTeams, createTeam, updateTeam, archiveTeam, restoreTeam } from '@/services/teamService';
 import { 
   exportSystemBackup, 
   importSystemRestore,
@@ -36,7 +36,9 @@ import {
   FileJson,
   Info,
   KeyRound,
-  Lock
+  Lock,
+  Archive,
+  RotateCcw
 } from 'lucide-react';
 
 const AdminPage = () => {
@@ -97,8 +99,8 @@ const AdminPage = () => {
       if (usersErr) throw usersErr;
       setUsers(usersData || []);
 
-      // 2. 전체 팀 로드
-      const teamsData = await getAllTeams();
+      // 2. 전체 팀 로드 (보관/숨김 처리된 팀 포함하여 관리자 화면에서 복구 가능하도록 조회)
+      const teamsData = await getAllTeams(true);
       setTeams(teamsData);
     } catch (error) {
       console.error('사용자/팀 목록 로드 실패:', error);
@@ -290,23 +292,36 @@ const AdminPage = () => {
     }
   };
 
-  const handleDeleteTeam = async (team: Team) => {
+  // 설명: 과거 주간 보고서·업무·Pending 이력을 보존하기 위해 영구 삭제 대신 목록에서 숨김(보관) 처리합니다
+  const handleArchiveTeam = async (team: Team) => {
     const memberCount = users.filter((u) => u.team_id === team.id).length;
-    if (memberCount > 0) {
-      if (!window.confirm(`⚠️ 경고: '${team.name}'에는 현재 ${memberCount}명의 소속 팀원이 있습니다.\n정말 삭제하시겠습니까? 팀 삭제 시 소속 팀원의 팀 지정이 해제됩니다.`)) {
-        return;
-      }
-    } else {
-      if (!window.confirm(`'${team.name}' 팀을 완전히 삭제하시겠습니까?`)) return;
-    }
+    const warningMsg = memberCount > 0
+      ? `'${team.name}'에는 현재 ${memberCount}명의 소속 팀원이 있습니다.\n목록에서 숨김 처리하시겠습니까? (과거 보고서 및 이력은 영구 보존됩니다)`
+      : `'${team.name}' 팀을 시스템 목록에서 숨김(보관) 처리하시겠습니까?\n과거 주간 보고서·업무·Pending 기록은 영구 삭제되지 않고 보존됩니다.`;
+
+    if (!window.confirm(warningMsg)) return;
 
     try {
-      await deleteTeam(team.id);
-      toast.success(`'${team.name}' 팀이 성공적으로 삭제되었습니다.`);
+      await archiveTeam(team.id);
+      toast.success(`'${team.name}' 팀이 목록에서 숨김 처리되었습니다. (과거 이력 보존)`);
       fetchUsersAndTeams();
     } catch (error) {
-      console.error('팀 삭제 실패:', error);
-      toast.error('팀 삭제에 실패했습니다.');
+      console.error('팀 숨김 처리 실패:', error);
+      toast.error('팀 숨김 처리에 실패했습니다.');
+    }
+  };
+
+  // 설명: 보관(숨김) 처리된 팀을 다시 시스템 목록에 표시합니다
+  const handleRestoreTeam = async (team: Team) => {
+    if (!window.confirm(`'${team.name}' 팀을 다시 시스템 목록에 표시하시겠습니까?`)) return;
+
+    try {
+      await restoreTeam(team.id);
+      toast.success(`'${team.name}' 팀이 시스템 목록으로 복구되었습니다.`);
+      fetchUsersAndTeams();
+    } catch (error) {
+      console.error('팀 복구 실패:', error);
+      toast.error('팀 복구에 실패했습니다.');
     }
   };
 
@@ -463,7 +478,7 @@ const AdminPage = () => {
             }`}
           >
             <Building2 className="h-3.5 w-3.5 text-indigo-500" />
-            팀 / TF팀 관리 ({teams.length}개)
+            팀 / TF팀 관리 ({teams.filter((t) => t.is_active !== false).length}개)
           </button>
 
           <button
@@ -571,11 +586,13 @@ const AdminPage = () => {
                               className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-sky-500/30"
                             >
                               <option value="">소속 팀 미배정</option>
-                              {teams.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.name}
-                                </option>
-                              ))}
+                              {teams
+                                .filter((t) => t.is_active !== false || t.id === user.team_id)
+                                .map((t) => (
+                                  <option key={t.id} value={t.id}>
+                                    {t.name}{t.is_active === false ? ' (보관됨)' : ''}
+                                  </option>
+                                ))}
                             </select>
                           </div>
                         </td>
@@ -663,72 +680,123 @@ const AdminPage = () => {
         </div>
       )}
 
-      {/* --- TAB 3: 팀(부서) 관리 --- */}
+      {/* --- TAB 3: 팀(부서) 관리 (영구 삭제 금지, 숨김/복구 보관함 지원) --- */}
       {activeTab === 'teams' && (
-        <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6 space-y-6">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                <Building2 className="h-5 w-5 text-indigo-500" /> 등록된 실제 부서(팀) 목록 ({teams.filter(t => t.name.endsWith('팀')).length}개)
-              </h2>
-              <p className="text-xs text-slate-500 mt-1">
-                주간 회의 보고서 작성 및 회원 가입에 사용되는 <b>실제 부서(팀)</b> 명칭만 관리합니다. 
-                <br />
-                <span className="text-rose-500 font-semibold">※ "팀"으로 끝나지 않는 프로젝트 및 TF조직은 [프로젝트 현황 및 스케줄 관리] 메뉴에서 추가/수정해 주세요. (자동 연동됨)</span>
-              </p>
+        <div className="space-y-6">
+          <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-6 space-y-6">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                  <Building2 className="h-5 w-5 text-indigo-500" /> 등록된 실제 부서(팀) 목록 ({teams.filter(t => t.name.endsWith('팀') && t.is_active !== false).length}개)
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  주간 회의 보고서 작성 및 회원 가입에 사용되는 <b>실제 부서(팀)</b> 명칭만 관리합니다. 숨김 처리 시 과거 이력은 영구 보존됩니다.
+                  <br />
+                  <span className="text-rose-500 font-semibold">※ "팀"으로 끝나지 않는 프로젝트 및 TF조직은 [프로젝트 현황 및 스케줄 관리] 메뉴에서 추가/수정해 주세요. (자동 연동됨)</span>
+                </p>
+              </div>
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {teams.filter(t => t.name.endsWith('팀')).map((team) => {
-              const memberCount = users.filter((u) => u.team_id === team.id).length;
-              return (
-                <div
-                  key={team.id}
-                  className="p-5 border border-slate-100 rounded-2xl bg-slate-50/50 hover:bg-white hover:border-slate-200 hover:shadow-md transition relative group flex flex-col justify-between space-y-4"
-                >
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
-                        순서: {team.display_order || 0}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {teams.filter(t => t.name.endsWith('팀') && t.is_active !== false).map((team) => {
+                const memberCount = users.filter((u) => u.team_id === team.id).length;
+                return (
+                  <div
+                    key={team.id}
+                    className="p-5 border border-slate-100 rounded-2xl bg-slate-50/50 hover:bg-white hover:border-slate-200 hover:shadow-md transition relative group flex flex-col justify-between space-y-4"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
+                          순서: {team.display_order || 0}
+                        </span>
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <button
+                            onClick={() => openEditTeamModal(team)}
+                            className="p-1 text-slate-400 hover:text-sky-600 hover:bg-slate-100 rounded transition"
+                            title="팀명 수정"
+                          >
+                            <Edit2 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            onClick={() => handleArchiveTeam(team)}
+                            className="p-1 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded transition"
+                            title="목록에서 숨김 (과거 이력 보존)"
+                          >
+                            <Archive className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <h3 className="font-extrabold text-slate-900 text-lg mt-2">{team.name}</h3>
+                      <p className="text-xs text-slate-500 mt-1 line-clamp-2">{team.description || '설명 없음'}</p>
+                    </div>
+
+                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                      <span className="flex items-center gap-1 font-semibold text-slate-700">
+                        <Users className="h-3.5 w-3.5 text-sky-500" /> 소속 팀원 {memberCount}명
                       </span>
-                      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <div className="flex items-center gap-2">
                         <button
                           onClick={() => openEditTeamModal(team)}
-                          className="p-1 text-slate-400 hover:text-sky-600 hover:bg-slate-100 rounded transition"
-                          title="팀명 수정"
+                          className="text-sky-600 font-bold hover:underline text-[11px]"
                         >
-                          <Edit2 className="h-3.5 w-3.5" />
+                          수정
                         </button>
                         <button
-                          onClick={() => handleDeleteTeam(team)}
-                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition"
-                          title="팀 삭제"
+                          onClick={() => handleArchiveTeam(team)}
+                          className="text-amber-600 font-bold hover:underline text-[11px]"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          목록에서 숨김
                         </button>
                       </div>
                     </div>
-
-                    <h3 className="font-extrabold text-slate-900 text-lg mt-2">{team.name}</h3>
-                    <p className="text-xs text-slate-500 mt-1 line-clamp-2">{team.description || '설명 없음'}</p>
                   </div>
-
-                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                    <span className="flex items-center gap-1 font-semibold text-slate-700">
-                      <Users className="h-3.5 w-3.5 text-sky-500" /> 소속 팀원 {memberCount}명
-                    </span>
-                    <button
-                      onClick={() => openEditTeamModal(team)}
-                      className="text-sky-600 font-bold hover:underline text-[11px]"
-                    >
-                      수정하기
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
+
+          {/* 설명: 숨김(보관) 처리된 부서 및 전담팀 이력 보관함 */}
+          {teams.some((t) => t.is_active === false) && (
+            <div className="bg-slate-50 rounded-2xl border border-slate-200 p-6 space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                  <Archive className="h-4 w-4 text-emerald-600" />
+                  보관(숨김)된 팀 / 프로젝트 전담팀 ({teams.filter((t) => t.is_active === false).length}개)
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  시스템 목록에서는 숨겨졌으나 과거 주간 보고서 및 업무 이력은 모두 안전하게 보관되어 있습니다. 필요 시 다시 표시할 수 있습니다.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                {teams
+                  .filter((t) => t.is_active === false)
+                  .map((team) => (
+                    <div
+                      key={team.id}
+                      className="p-4 border border-slate-200 rounded-xl bg-white flex flex-col justify-between space-y-3"
+                    >
+                      <div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                            보관됨(숨김)
+                          </span>
+                        </div>
+                        <h4 className="font-bold text-slate-700 text-base mt-2">{team.name}</h4>
+                        <p className="text-xs text-slate-400 mt-1 line-clamp-2">{team.description || '설명 없음'}</p>
+                      </div>
+                      <button
+                        onClick={() => handleRestoreTeam(team)}
+                        className="w-full py-1.5 px-3 bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold rounded-lg border border-sky-200 transition flex items-center justify-center gap-1"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> 다시 표시 (복구)
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -58,7 +58,7 @@ const Dashboard = () => {
         getAllTeams(),
         getPendingStats(),
         getHighPriorityPendingItems(),
-        supabase.from('projects').select('*, phases:project_phases(*)').order('display_order', { ascending: true }).order('name', { ascending: true }),
+        supabase.from('projects').select('*, phases:project_phases(*)').neq('status', 'completed').order('display_order', { ascending: true }).order('name', { ascending: true }),
         supabase.from('project_mobilizations').select('*, user:user_profiles!project_mobilizations_user_id_fkey(full_name), offline:offline_personnel!project_mobilizations_offline_personnel_id_fkey(full_name), project:projects(name)').order('start_date', { ascending: true }),
         getWeeklyUpdatesByWeek(weekStartDate),
         supabase.from('user_profiles').select('*'),
@@ -87,8 +87,10 @@ const Dashboard = () => {
     }
   };
 
+  // 설명: 활성 팀 목록에 속한 팀만 집계하여 숨김 팀으로 인한 제출률 오차를 방지합니다
+  const activeTeamIdSet = new Set(teams.map((t) => t.id));
   const submittedUpdates = currentUpdates.filter(u => u.status === 'submitted' || u.status === 'reviewed');
-  const submittedTeams = new Set(submittedUpdates.filter(u => u.team_id).map(u => u.team_id));
+  const submittedTeams = new Set(submittedUpdates.filter(u => u.team_id && activeTeamIdSet.has(u.team_id)).map(u => u.team_id));
   const submittedCount = submittedTeams.size;
 
   // Monthly Aggregation for M-Plan

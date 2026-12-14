@@ -444,9 +444,11 @@ const WeeklyReport = () => {
     (sum, u) => sum + (u.tasks?.filter((t) => t.task_type === 'plan').length || 0),
     0
   );
+  // 설명: 현재 활성 팀 목록 기준으로 제출률을 정확히 계산합니다
+  const activeTeamIdSet = new Set(teams.map((t) => t.id));
   const submittedTeams = new Set(
     weeklyUpdates
-      .filter((u) => (u.status === 'submitted' || u.status === 'reviewed') && u.team_id)
+      .filter((u) => (u.status === 'submitted' || u.status === 'reviewed') && u.team_id && activeTeamIdSet.has(u.team_id))
       .map((u) => u.team_id)
   );
   const submittedCount = submittedTeams.size;
@@ -1310,6 +1312,28 @@ const WeeklyReport = () => {
                     update,
                     title,
                     '프로젝트 공통 보고 (팀 미지정)',
+                    prevUpdate
+                  );
+                })}
+
+              {/* 설명: 목록에서 숨김(보관) 처리된 팀이라도 해당 주차에 제출된 과거 기록이 있으면 보존하여 표시합니다 */}
+              {weeklyUpdates
+                .filter((u) => u.team_id && !activeTeamIdSet.has(u.team_id))
+                .map((update) => {
+                  const archivedTeamName = update.team?.name || update.project?.name || '보관된 팀';
+                  const isCommonTeam = archivedTeamName.endsWith('팀');
+                  const titleSuffix =
+                    isCommonTeam && update.project && update.project.name !== archivedTeamName
+                      ? ` - ${update.project.name}`
+                      : '';
+                  const prevUpdate = prevWeeklyUpdates.find(
+                    (u) => u.team_id === update.team_id && u.project_id === update.project_id
+                  );
+
+                  return renderUpdateDetailCard(
+                    update,
+                    `${archivedTeamName}${titleSuffix}`,
+                    '종료/보관 팀 과거 기록',
                     prevUpdate
                   );
                 })}

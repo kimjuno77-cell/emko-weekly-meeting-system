@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import { Project, ProjectPhase } from '../types';
 import toast from 'react-hot-toast';
-import { Plus, X, Calendar, Edit2, Trash2, ArrowUp, ArrowDown } from 'lucide-react';
+import { Plus, X, Calendar, Edit2, ArrowUp, ArrowDown, Archive, RotateCcw } from 'lucide-react';
 
 import { personnelService } from '../services/personnelService';
 import { recommendPersonnel } from '../services/workloadService';
@@ -13,6 +13,8 @@ const ProjectManagement: React.FC = () => {
   const [projects, setProjects] = useState<(Project & { phases: (ProjectPhase & { mobilizations: any[] })[] })[]>([]);
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  // 설명: 진행 중 프로젝트 목록과 완료·보관(숨김) 프로젝트 목록을 구분하는 탭 상태
+  const [activeTab, setActiveTab] = useState<'active' | 'completed'>('active');
   
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editProjectId, setEditProjectId] = useState<string | null>(null);
@@ -187,42 +189,96 @@ const ProjectManagement: React.FC = () => {
     }
   };
 
-  const handleDeleteProject = async (id: string, name: string) => {
-    if (!window.confirm(`'${name}' 프로젝트를 정말 삭제하시겠습니까?\n하위 페이즈(Phase) 및 연관된 인력 투입 계획도 모두 삭제됩니다.`)) return;
+  // 설명: 프로젝트의 완료 여부에 따라 동명의 전담팀(teams) 노출 상태(is_active)를 함께 동기화합니다
+  const syncProjectTeamVisibility = async (name: string, isCompleted: boolean) => {
+    try {
+      const { error } = await supabase
+        .from('teams')
+        .update({ is_active: !isCompleted })
+        .eq('name', name);
+
+      if (error) {
+        console.warn('전담팀 숨김/복구 동기화 중 오류:', error);
+      }
+    } catch (syncErr) {
+      console.warn('전담팀 동기화 예외:', syncErr);
+    }
+  };
+
+  // 설명: 완료 처리 시 영구 삭제하지 않고 상태를 completed로 전환하여 목록에서 숨기고 이전 기록을 보존합니다
+  const handleArchiveProject = async (project: Project) => {
+    if (
+      !window.confirm(
+        `'${project.name}' 프로젝트를 완료 처리하여 목록에서 숨기시겠습니까?\n이전 주간 보고서·일정(Phase)·인력 투입 기록은 영구 삭제되지 않고 보관함에 안전하게 보존됩니다.`
+      )
+    ) {
+      return;
+    }
 
     try {
-      const { error } = await supabase.from('projects').delete().eq('id', id);
+      const { error } = await supabase
+        .from('projects')
+        .update({ status: 'completed' })
+        .eq('id', project.id);
       if (error) throw error;
-      
-      toast.success('프로젝트가 삭제되었습니다.');
+
+      await syncProjectTeamVisibility(project.name, true);
+      toast.success('프로젝트가 완료 보관 처리되어 일반 목록에서 숨겨졌습니다. (이전 기록 보존)');
       fetchProjects();
     } catch (error: any) {
-      console.error('Error deleting project:', error);
-      toast.error(`삭제 실패: ${error.message}`);
+      console.error('Error archiving project:', error);
+      toast.error(`완료 보관 처리 실패: ${error.message}`);
+    }
+  };
+
+  // 설명: 완료·보관함의 프로젝트를 다시 진행 중(active) 상태로 복구합니다
+  const handleRestoreProject = async (project: Project) => {
+    if (!window.confirm(`'${project.name}' 프로젝트를 다시 진행 중 목록으로 복구하시겠습니까?`)) return;
+
+    try {
+      const { error } = await supabase
+        .from('projects')
+        .update({ status: 'active' })
+        .eq('id', project.id);
+      if (error) throw error;
+
+      await syncProjectTeamVisibility(project.name, false);
+      toast.success('프로젝트가 진행 중 목록으로 복구되었습니다.');
+      fetchProjects();
+    } catch (error: any) {
+      console.error('Error restoring project:', error);
+      toast.error(`복구 실패: ${error.message}`);
     }
   };
 
   const handleMoveProject = async (index: number, direction: 'up' | 'down') => {
+    const targetList = activeTab === 'active'
+      ? projects.filter((p) => p.status !== 'completed')
+      : projects.filter((p) => p.status === 'completed');
+    const otherList = activeTab === 'active'
+      ? projects.filter((p) => p.status === 'completed')
+      : projects.filter((p) => p.status !== 'completed');
+
     if (direction === 'up' && index === 0) return;
-    if (direction === 'down' && index === projects.length - 1) return;
+    if (direction === 'down' && index === targetList.length - 1) return;
 
     const newIndex = direction === 'up' ? index - 1 : index + 1;
-    const currentProject = projects[index];
-    const targetProject = projects[newIndex];
+    const reorderedTarget = [...targetList];
+    const currentProject = reorderedTarget[index];
+    reorderedTarget[index] = reorderedTarget[newIndex];
+    reorderedTarget[newIndex] = currentProject;
 
-    const newProjects = [...projects];
-    // 위치 교환
-    newProjects[index] = targetProject;
-    newProjects[newIndex] = currentProject;
+    const mergedProjects = activeTab === 'active'
+      ? [...reorderedTarget, ...otherList]
+      : [...otherList, ...reorderedTarget];
 
     try {
-      // 설명: 모든 프로젝트의 display_order를 현재 배열 순서대로 재할당하여 업데이트
-      const updates = newProjects.map((p, i) => ({
+      // 설명: 모든 프로젝트의 display_order를 변경된 순서대로 재할당하여 업데이트합니다
+      const updates = mergedProjects.map((p, i) => ({
         id: p.id,
         display_order: i
       }));
 
-      // 개별 업데이트 실행
       for (const update of updates) {
         await supabase
           .from('projects')
@@ -253,20 +309,27 @@ const ProjectManagement: React.FC = () => {
         const { error } = await supabase
           .from('projects')
           .update({
-            name: projectName,
+            name: projectName.trim(),
             description: projectDesc,
             status: projectStatus,
           })
           .eq('id', editProjectId);
 
         if (error) throw error;
-        toast.success('프로젝트가 수정되었습니다.');
+
+        // 설명: 프로젝트 상태가 완료(completed)로 변경되면 동명의 전담팀도 함께 목록에서 숨겨집니다
+        await syncProjectTeamVisibility(projectName.trim(), projectStatus === 'completed');
+        toast.success(
+          projectStatus === 'completed'
+            ? '프로젝트가 완료 보관 처리되어 일반 목록에서 숨겨졌습니다.'
+            : '프로젝트가 수정되었습니다.'
+        );
       } else {
         // 신규 생성
         const { data: projectData, error: projectError } = await supabase
           .from('projects')
           .insert({
-            name: projectName,
+            name: projectName.trim(),
             description: projectDesc,
             status: projectStatus,
             display_order: projects.length > 0 ? projects.length : 0
@@ -293,8 +356,9 @@ const ProjectManagement: React.FC = () => {
         // 추가 요구사항: 프로젝트 생성 시, 프로젝트 이름으로 팀 자동 생성
         try {
           await supabase.from('teams').insert({
-            name: projectName,
-            description: '프로젝트 전담 팀 (자동 생성)'
+            name: projectName.trim(),
+            description: '프로젝트 전담 팀 (자동 생성)',
+            is_active: projectStatus !== 'completed'
           });
         } catch (teamErr) {
           console.warn('팀 자동 생성 중 오류 발생 (이미 존재하는 이름일 수 있습니다):', teamErr);
@@ -333,13 +397,17 @@ const ProjectManagement: React.FC = () => {
     }
   };
 
+  const activeProjectsList = projects.filter((p) => p.status !== 'completed');
+  const completedProjectsList = projects.filter((p) => p.status === 'completed');
+  const displayedProjects = activeTab === 'active' ? activeProjectsList : completedProjectsList;
+
   return (
     <div className="max-w-7xl mx-auto space-y-6">
       <div className="flex justify-between items-center bg-white p-6 rounded-xl shadow-sm border border-slate-200">
         <div>
           <h1 className="text-2xl font-bold text-slate-800 mb-2">프로젝트 현황 및 스케줄 관리</h1>
           <p className="text-slate-500 text-sm">
-            설계부터 시운전까지 전체 프로세스의 일정 지연(Delay) 및 선행(Ahead) 여부를 트래킹합니다.
+            설계부터 시운전까지 전체 프로세스의 일정 지연(Delay) 및 선행(Ahead) 여부를 트래킹합니다. 완료된 프로젝트는 영구 삭제 없이 보관함으로 이동됩니다.
           </p>
         </div>
         <button
@@ -351,19 +419,66 @@ const ProjectManagement: React.FC = () => {
         </button>
       </div>
 
+      {/* 설명: 진행 중 프로젝트와 완료·보관(숨김) 프로젝트를 분리하여 이전 기록을 안전하게 열람합니다 */}
+      <div className="flex flex-wrap items-center gap-2 bg-white p-2 rounded-xl border border-slate-200 shadow-sm w-fit">
+        <button
+          type="button"
+          onClick={() => setActiveTab('active')}
+          className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 ${
+            activeTab === 'active'
+              ? 'bg-sky-600 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          <span>진행 중 프로젝트</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[10px] ${
+              activeTab === 'active' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            {activeProjectsList.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('completed')}
+          className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 ${
+            activeTab === 'completed'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          <Archive className="w-3.5 h-3.5" />
+          <span>완료·보관 프로젝트 (이전 기록)</span>
+          <span
+            className={`px-1.5 py-0.5 rounded text-[10px] ${
+              activeTab === 'completed' ? 'bg-white/20 text-white' : 'bg-emerald-50 text-emerald-700'
+            }`}
+          >
+            {completedProjectsList.length}
+          </span>
+        </button>
+      </div>
+
       <div className="space-y-6">
         {loading ? (
           <div className="bg-white p-12 rounded-xl border border-slate-200 flex justify-center items-center">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-sky-600"></div>
           </div>
-        ) : projects.length === 0 ? (
+        ) : displayedProjects.length === 0 ? (
           <div className="bg-white p-12 rounded-xl border border-slate-200 text-center text-slate-500">
             <RocketIcon className="w-12 h-12 mx-auto text-slate-300 mb-4" />
-            등록된 프로젝트가 없습니다.<br/>
-            새 프로젝트를 추가하여 관리를 시작하세요.
+            {activeTab === 'completed' ? (
+              <>완료 보관된 프로젝트가 없습니다.</>
+            ) : (
+              <>
+                진행 중인 프로젝트가 없습니다.<br/>
+                새 프로젝트를 추가하여 관리를 시작하세요.
+              </>
+            )}
           </div>
         ) : (
-          projects.map((project, index) => (
+          displayedProjects.map((project, index) => (
             <div key={project.id} className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
               <div className="bg-slate-50 border-b border-slate-200 p-5 flex justify-between items-center">
                 <div>
@@ -374,28 +489,32 @@ const ProjectManagement: React.FC = () => {
                       project.status === 'completed' ? 'bg-emerald-100 text-emerald-700' :
                       'bg-slate-200 text-slate-600'
                     }`}>
-                      {project.status === 'active' ? '진행 중' : project.status === 'completed' ? '완료' : '보류'}
+                      {project.status === 'active' ? '진행 중' : project.status === 'completed' ? '완료·보관' : '보류'}
                     </span>
                   </h2>
                   <p className="text-sm text-slate-500 mt-1">{project.description}</p>
                 </div>
                 <div className="flex space-x-2">
-                  <button
-                    onClick={() => handleMoveProject(index, 'up')}
-                    disabled={index === 0}
-                    className="p-2 text-slate-400 hover:text-sky-600 bg-white rounded-lg border border-slate-200 hover:border-sky-300 transition shadow-sm disabled:opacity-50 disabled:hover:border-slate-200 disabled:hover:text-slate-400"
-                    title="위로 이동"
-                  >
-                    <ArrowUp className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => handleMoveProject(index, 'down')}
-                    disabled={index === projects.length - 1}
-                    className="p-2 text-slate-400 hover:text-sky-600 bg-white rounded-lg border border-slate-200 hover:border-sky-300 transition shadow-sm disabled:opacity-50 disabled:hover:border-slate-200 disabled:hover:text-slate-400"
-                    title="아래로 이동"
-                  >
-                    <ArrowDown className="w-4 h-4" />
-                  </button>
+                  {activeTab === 'active' && (
+                    <>
+                      <button
+                        onClick={() => handleMoveProject(index, 'up')}
+                        disabled={index === 0}
+                        className="p-2 text-slate-400 hover:text-sky-600 bg-white rounded-lg border border-slate-200 hover:border-sky-300 transition shadow-sm disabled:opacity-50 disabled:hover:border-slate-200 disabled:hover:text-slate-400"
+                        title="위로 이동"
+                      >
+                        <ArrowUp className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => handleMoveProject(index, 'down')}
+                        disabled={index === displayedProjects.length - 1}
+                        className="p-2 text-slate-400 hover:text-sky-600 bg-white rounded-lg border border-slate-200 hover:border-sky-300 transition shadow-sm disabled:opacity-50 disabled:hover:border-slate-200 disabled:hover:text-slate-400"
+                        title="아래로 이동"
+                      >
+                        <ArrowDown className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
                   <button 
                     onClick={() => openEditModal(project)}
                     className="p-2 text-slate-400 hover:text-sky-600 bg-white rounded-lg border border-slate-200 hover:border-sky-300 transition shadow-sm"
@@ -403,13 +522,25 @@ const ProjectManagement: React.FC = () => {
                   >
                     <Edit2 className="w-4 h-4" />
                   </button>
-                  <button 
-                    onClick={() => handleDeleteProject(project.id, project.name)}
-                    className="p-2 text-slate-400 hover:text-red-600 bg-white rounded-lg border border-slate-200 hover:border-red-300 transition shadow-sm"
-                    title="삭제"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {project.status !== 'completed' ? (
+                    <button 
+                      onClick={() => handleArchiveProject(project)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-50 bg-white rounded-lg border border-emerald-200 transition shadow-sm"
+                      title="완료 보관(목록 숨김, 기록 보존)"
+                    >
+                      <Archive className="w-3.5 h-3.5" />
+                      <span>완료 보관</span>
+                    </button>
+                  ) : (
+                    <button 
+                      onClick={() => handleRestoreProject(project)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-sky-700 hover:bg-sky-50 bg-white rounded-lg border border-sky-200 transition shadow-sm"
+                      title="진행 중으로 복구"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>복구</span>
+                    </button>
+                  )}
                 </div>
               </div>
               
