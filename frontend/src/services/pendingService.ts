@@ -1,4 +1,4 @@
-﻿// 설명: Pending 항목 관련 API 호출 서비스 (UUID/날짜 유효성 자동 정리 및 오류 자동 복구 포함)
+// 설명: Pending 항목 관련 API 호출 서비스 (UUID/날짜 유효성 자동 정리 및 오류 자동 복구 포함)
 
 import { supabase } from '@/lib/supabase';
 import { PendingItem, PendingItemInput } from '@/types';
@@ -157,18 +157,32 @@ export const createPendingItem = async (
   return data;
 };
 
-// 설명: Pending 항목 수정 (UUID 및 날짜 필드 자동 정리)
+// 설명: Pending 항목 수정 (부분 업데이트 보존 및 연관 Task await 동기화 포함)
 export const updatePendingItem = async (
   itemId: string,
-  updates: Partial<PendingItemInput>
+  updates: Partial<PendingItemInput> & { is_completed?: boolean; completed_date?: string | null }
 ): Promise<PendingItem> => {
+  // 설명: 전달된 필드만 안전하게 정리하여 부분 수정 시 기존 담당자/목표일이 지워지지 않도록 합니다
   const sanitizedUpdates: any = {
     ...updates,
-    assigned_to: updates.assigned_to ? updates.assigned_to : null,
-    target_date: updates.target_date ? updates.target_date : null,
   };
+  if (updates.assigned_to !== undefined) {
+    sanitizedUpdates.assigned_to = updates.assigned_to ? updates.assigned_to : null;
+  }
+  if (updates.target_date !== undefined) {
+    sanitizedUpdates.target_date = updates.target_date ? updates.target_date : null;
+  }
 
-  const { data, error } = await supabase
+  // 설명: 상태(status) 변경에 맞춰 완료 여부(is_completed)와 완료일(completed_date)을 일관되게 맞춥니다
+  if (updates.status === 'completed') {
+    sanitizedUpdates.is_completed = true;
+    sanitizedUpdates.completed_date = updates.completed_date ?? new Date().toISOString().split('T')[0];
+  } else if (updates.status !== undefined && updates.is_completed === undefined) {
+    sanitizedUpdates.is_completed = false;
+    sanitizedUpdates.completed_date = null;
+  }
+
+  let { data, error } = await supabase
     .from('pending_items')
     .update(sanitizedUpdates)
     .eq('id', itemId)
@@ -179,7 +193,7 @@ export const updatePendingItem = async (
       related_task:tasks(*)
     `)
     .single();
-  
+
   if (error) {
     if (error.code === 'PGRST204' || error.message.includes('column')) {
       delete sanitizedUpdates.assignee_name;
@@ -202,38 +216,52 @@ export const updatePendingItem = async (
         console.error('Pending 항목 수정 재시도 실패:', retryErr);
         throw new Error(retryErr.message || 'Pending 항목을 수정하는데 실패했습니다.');
       }
-      return retryData;
+      data = retryData;
+    } else {
+      console.error('Pending 항목 수정 실패:', error);
+      throw new Error(error.message || 'Pending 항목을 수정하는데 실패했습니다.');
     }
-
-    console.error('Pending 항목 수정 실패:', error);
-    throw new Error(error.message || 'Pending 항목을 수정하는데 실패했습니다.');
   }
 
-  // 연관된 Task가 있다면 동기화 업데이트
+  // 설명: 연관된 Task가 있다면 await로 안전하게 동기화 업데이트합니다
   if (data && data.related_task_id) {
-    let taskStatus = 'pending';
-    if (data.status === 'in_progress') taskStatus = 'in_progress';
-    else if (data.status === 'completed') taskStatus = 'completed';
-    else if (data.status === 'waiting') taskStatus = 'blocked';
-    else if (data.status === 'cancelled') taskStatus = 'cancelled';
+    try {
+      let taskStatus = 'pending';
+      if (data.status === 'in_progress') taskStatus = 'in_progress';
+      else if (data.status === 'completed') taskStatus = 'completed';
+      else if (data.status === 'waiting') taskStatus = 'blocked';
+      else if (data.status === 'cancelled') taskStatus = 'cancelled';
 
-    // 비동기 실행 (실패해도 Pending 업데이트 성공 유지)
-    supabase.from('tasks').update({
-      title: data.title,
-      description: data.description,
-      status: taskStatus,
-      priority: data.priority,
-      assigned_to: data.assigned_to,
-      progress_percentage: data.status === 'completed' ? 100 : (data.status === 'pending' ? 0 : undefined)
-    }).eq('id', data.related_task_id).then(({ error }) => {
-      if (error) console.error('연관된 Task 업데이트 실패:', error);
-    });
+      const taskUpdates: Record<string, any> = {
+        title: data.title,
+        description: data.description,
+        status: taskStatus,
+        priority: data.priority,
+        assigned_to: data.assigned_to,
+      };
+      if (data.status === 'completed') {
+        taskUpdates.progress_percentage = 100;
+      } else if (data.status === 'pending') {
+        taskUpdates.progress_percentage = 0;
+      }
+
+      const { error: taskSyncErr } = await supabase
+        .from('tasks')
+        .update(taskUpdates)
+        .eq('id', data.related_task_id);
+
+      if (taskSyncErr) {
+        console.error('연관된 Task 업데이트 실패:', taskSyncErr);
+      }
+    } catch (syncErr) {
+      console.error('연관된 Task 동기화 중 예외 발생:', syncErr);
+    }
   }
-  
+
   return data;
 };
 
-// 설명: Pending 항목 완료 처리
+// 설명: Pending 항목 완료 처리 (연관된 Task도 await로 함께 완료 처리)
 export const completePendingItem = async (itemId: string): Promise<PendingItem> => {
   const { data, error } = await supabase
     .from('pending_items')
@@ -250,22 +278,76 @@ export const completePendingItem = async (itemId: string): Promise<PendingItem> 
       related_task:tasks(*)
     `)
     .single();
-  
+
   if (error) {
     console.error('Pending 항목 완료 처리 실패:', error);
     throw new Error('Pending 항목 완료 처리에 실패했습니다.');
   }
 
-  // 연관된 Task 완료 처리 동기화
+  // 설명: 연관된 Task가 있으면 await로 완료 및 진행률 100%를 동기화합니다
   if (data && data.related_task_id) {
-    supabase.from('tasks').update({
-      status: 'completed',
-      progress_percentage: 100
-    }).eq('id', data.related_task_id).then(({ error }) => {
-      if (error) console.error('연관된 Task 업데이트 실패:', error);
-    });
+    try {
+      const { error: taskSyncErr } = await supabase
+        .from('tasks')
+        .update({
+          status: 'completed',
+          progress_percentage: 100,
+        })
+        .eq('id', data.related_task_id);
+
+      if (taskSyncErr) {
+        console.error('연관된 Task 완료 동기화 실패:', taskSyncErr);
+      }
+    } catch (syncErr) {
+      console.error('연관된 Task 완료 동기화 중 예외 발생:', syncErr);
+    }
   }
-  
+
+  return data;
+};
+
+// 설명: 완료된 Pending 항목을 다시 진행 중 상태로 복구합니다 (연관된 Task도 함께 복구)
+export const reopenPendingItem = async (itemId: string): Promise<PendingItem> => {
+  const { data, error } = await supabase
+    .from('pending_items')
+    .update({
+      is_completed: false,
+      status: 'in_progress',
+      completed_date: null,
+    })
+    .eq('id', itemId)
+    .select(`
+      *,
+      team:teams(*),
+      assignee:user_profiles!assigned_to(*),
+      related_task:tasks(*)
+    `)
+    .single();
+
+  if (error) {
+    console.error('Pending 항목 완료 해제 실패:', error);
+    throw new Error('Pending 항목 복구 처리에 실패했습니다.');
+  }
+
+  // 설명: 연관된 Task가 있다면 진행 중 상태로 함께 되돌립니다
+  if (data && data.related_task_id) {
+    try {
+      const { error: taskSyncErr } = await supabase
+        .from('tasks')
+        .update({
+          status: 'in_progress',
+          progress_percentage: 50,
+        })
+        .eq('id', data.related_task_id);
+
+      if (taskSyncErr) {
+        console.error('연관된 Task 복구 동기화 실패:', taskSyncErr);
+      }
+    } catch (syncErr) {
+      console.error('연관된 Task 복구 동기화 중 예외 발생:', syncErr);
+    }
+  }
+
   return data;
 };
 

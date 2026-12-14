@@ -6,6 +6,7 @@ import {
   createPendingItem,
   updatePendingItem,
   completePendingItem,
+  reopenPendingItem,
   deletePendingItem
 } from '@/services/pendingService';
 import { getAllTeams } from '@/services/teamService';
@@ -31,11 +32,11 @@ const PendingTracker = () => {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // 필터 상태
+  // 필터 및 보관함 탭 상태
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedTeamFilter, setSelectedTeamFilter] = useState('');
   const [selectedPriorityFilter, setSelectedPriorityFilter] = useState('');
-  const [showCompleted, setShowCompleted] = useState(false);
+  const [activeTab, setActiveTab] = useState<'active' | 'completed' | 'all'>('active');
 
   // 모달 상태
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -53,27 +54,21 @@ const PendingTracker = () => {
 
   useEffect(() => {
     fetchInitialData();
-  }, [showCompleted]);
+  }, []);
 
   const fetchInitialData = async () => {
     try {
       setLoading(true);
       
-      // 1. Pending 항목 직접 조회 (필요 시 완료 여부 조건 반영)
-      let query = supabase
+      // 1. 진행 중 항목과 완료 보관함 건수를 정확히 표시하기 위해 전체 Pending 항목을 조회합니다
+      const { data: pendingData, error: pendingErr } = await supabase
         .from('pending_items')
         .select(`
           *,
           team:teams(*),
           assignee:user_profiles!assigned_to(*),
           related_task:tasks(*)
-        `);
-      
-      if (!showCompleted) {
-        query = query.eq('is_completed', false);
-      }
-      
-      const { data: pendingData, error: pendingErr } = await query
+        `)
         .order('priority', { ascending: true })
         .order('target_date', { ascending: true });
 
@@ -143,7 +138,7 @@ const PendingTracker = () => {
 
     try {
       if (editingItem) {
-        // 수정
+        // 수정 (상태가 completed이면 updatePendingItem 내부에서 자동 완료 및 보관함 이동 처리)
         await updatePendingItem(editingItem.id, {
           team_id: itemTeamId,
           title: itemTitle,
@@ -154,13 +149,12 @@ const PendingTracker = () => {
           status: itemStatus,
           notes: itemNotes
         });
-        
-        // 상태 완료 토글 체크
-        if (itemStatus === 'completed' && !editingItem.is_completed) {
-          await completePendingItem(editingItem.id);
-        }
-        
-        toast.success('Pending 항목이 수정되었습니다.');
+
+        toast.success(
+          itemStatus === 'completed'
+            ? 'Pending 항목이 완료 처리되어 완료 항목 보관함에 저장되었습니다.'
+            : 'Pending 항목이 수정되었습니다.'
+        );
       } else {
         // 추가
         await createPendingItem({
@@ -188,17 +182,13 @@ const PendingTracker = () => {
   const handleToggleComplete = async (item: PendingItem) => {
     try {
       if (item.is_completed) {
-        // 완료 해제 -> 'pending' 상태로 전환
-        await updatePendingItem(item.id, {
-          status: 'pending',
-          is_completed: false,
-          completed_date: undefined as any
-        } as any);
-        toast.success('완료 해제 처리되었습니다.');
+        // 완료 해제 -> 진행 중 상태로 복구 (연관 Task도 함께 복구)
+        await reopenPendingItem(item.id);
+        toast.success('완료 해제되어 진행 중 목록으로 복구되었습니다.');
       } else {
-        // 완료 처리
+        // 완료 처리 -> 완료 항목 보관함에 저장
         await completePendingItem(item.id);
-        toast.success('작업이 완료 처리되었습니다!');
+        toast.success('작업이 완료 처리되어 완료 항목 보관함에 저장되었습니다!');
       }
       fetchInitialData();
     } catch (error) {
@@ -223,18 +213,39 @@ const PendingTracker = () => {
     }
   };
 
-  // 필터링 적용된 목록 계산
-  const filteredItems = pendingItems.filter((item) => {
-    const matchesSearch =
-      item.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      item.item_id?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (item.description && item.description.toLowerCase().includes(searchTerm.toLowerCase()));
-      
-    const matchesTeam = selectedTeamFilter ? item.team_id === selectedTeamFilter : true;
-    const matchesPriority = selectedPriorityFilter ? item.priority === selectedPriorityFilter : true;
+  // 탭별 건수 계산
+  const activeCount = pendingItems.filter((item) => !item.is_completed).length;
+  const completedCount = pendingItems.filter((item) => item.is_completed).length;
 
-    return matchesSearch && matchesTeam && matchesPriority;
-  });
+  // 필터링 및 탭 정렬 적용된 목록 계산
+  const filteredItems = pendingItems
+    .filter((item) => {
+      const matchesTab =
+        activeTab === 'active'
+          ? !item.is_completed
+          : activeTab === 'completed'
+          ? item.is_completed
+          : true;
+
+      const matchesSearch =
+        item.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        item.item_id?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        (item.description && item.description.toLowerCase().includes(searchTerm.toLowerCase()));
+
+      const matchesTeam = selectedTeamFilter ? item.team_id === selectedTeamFilter : true;
+      const matchesPriority = selectedPriorityFilter ? item.priority === selectedPriorityFilter : true;
+
+      return matchesTab && matchesSearch && matchesTeam && matchesPriority;
+    })
+    .sort((a, b) => {
+      // 설명: 완료 항목 보관함에서는 최근에 완료된 항목이 최상단에 보이도록 정렬합니다
+      if (activeTab === 'completed') {
+        const dateA = a.completed_date || a.updated_at || '';
+        const dateB = b.completed_date || b.updated_at || '';
+        return dateB.localeCompare(dateA);
+      }
+      return 0;
+    });
 
   // 오늘 날짜 구하기 (연체 체크용)
   const todayStr = new Date().toISOString().split('T')[0];
@@ -257,9 +268,67 @@ const PendingTracker = () => {
         </button>
       </div>
 
+      {/* 진행 중 / 완료 항목 보관함 탭 */}
+      <div className="flex flex-wrap items-center gap-2 bg-white p-2 rounded-2xl border border-slate-100 shadow-sm w-fit">
+        <button
+          type="button"
+          onClick={() => setActiveTab('active')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
+            activeTab === 'active'
+              ? 'bg-sky-500 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          <span>진행 중 Pending</span>
+          <span
+            className={`px-1.5 py-0.5 rounded-md text-[10px] ${
+              activeTab === 'active' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            {activeCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('completed')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
+            activeTab === 'completed'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          <span>완료 항목 보관함</span>
+          <span
+            className={`px-1.5 py-0.5 rounded-md text-[10px] ${
+              activeTab === 'completed' ? 'bg-white/20 text-white' : 'bg-emerald-50 text-emerald-700'
+            }`}
+          >
+            {completedCount}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('all')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
+            activeTab === 'all'
+              ? 'bg-slate-800 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-50'
+          }`}
+        >
+          <span>전체 보기</span>
+          <span
+            className={`px-1.5 py-0.5 rounded-md text-[10px] ${
+              activeTab === 'all' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            {pendingItems.length}
+          </span>
+        </button>
+      </div>
+
       {/* 필터 바 */}
       <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-3 md:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           {/* 검색 필터 */}
           <div className="relative">
             <Search className="absolute left-3 top-3 h-4 w-4 text-slate-400" />
@@ -301,19 +370,6 @@ const PendingTracker = () => {
               <option value="low">낮음 (Low)</option>
             </select>
           </div>
-
-          {/* 완료 항목 보기 토글 */}
-          <div className="flex items-center justify-end">
-            <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={showCompleted}
-                onChange={(e) => setShowCompleted(e.target.checked)}
-                className="rounded text-sky-500 focus:ring-sky-500 h-4 w-4"
-              />
-              완료된 항목 포함
-            </label>
-          </div>
         </div>
       </div>
 
@@ -326,7 +382,9 @@ const PendingTracker = () => {
         <div className="bg-white rounded-3xl border border-slate-100 shadow-sm p-6 sm:p-8 space-y-4">
           {filteredItems.length === 0 ? (
             <div className="py-16 text-center text-slate-400 text-xs">
-              등록되거나 추적 중인 Pending 안건이 존재하지 않습니다. 🎉
+              {activeTab === 'completed'
+                ? '완료 항목 보관함에 저장된 내역이 아직 없습니다.'
+                : '등록되거나 추적 중인 Pending 안건이 존재하지 않습니다. 🎉'}
             </div>
           ) : (
             <div className="space-y-3">

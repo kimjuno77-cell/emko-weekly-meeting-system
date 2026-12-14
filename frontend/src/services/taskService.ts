@@ -3,6 +3,10 @@
 import { supabase } from '@/lib/supabase';
 import { Task, TaskInput, TaskType } from '@/types';
 
+// 설명: [이관] 접두어를 제거하고 공백/대소문자를 정규화하여 제목 일치 여부를 비교합니다
+const normalizeTitleForMatch = (title: string): string =>
+  title.replace(/^\[이관\]\s*/g, '').trim().toLowerCase();
+
 // 설명: 특정 주간 업데이트의 모든 작업 항목 가져오기
 export const getTasksByWeeklyUpdate = async (
   weeklyUpdateId: string
@@ -98,15 +102,25 @@ export const createTask = async (input: TaskInput): Promise<Task> => {
   return data;
 };
 
-// 설명: 작업 항목 수정 (UUID 및 스키마 캐시 오류 자동 호환)
+// 설명: 작업 항목 수정 (UUID/스키마 캐시 자동 호환 및 연관 Pending 항목 동기화 보장)
 export const updateTask = async (
   taskId: string,
   updates: Partial<TaskInput>
 ): Promise<Task> => {
+  // 설명: 부분 업데이트 시 assigned_to가 전달되지 않았다면 기존 담당자 값이 초기화되지 않도록 보존합니다
   const sanitizedUpdates: any = {
     ...updates,
-    assigned_to: updates.assigned_to ? updates.assigned_to : null,
   };
+  if (updates.assigned_to !== undefined) {
+    sanitizedUpdates.assigned_to = updates.assigned_to ? updates.assigned_to : null;
+  }
+
+  // 설명: 진행률 100%와 완료(completed) 상태 간의 일관성을 자동으로 맞춥니다
+  if (updates.progress_percentage === 100 && updates.status === undefined) {
+    sanitizedUpdates.status = 'completed';
+  } else if (updates.status === 'completed' && updates.progress_percentage === undefined) {
+    sanitizedUpdates.progress_percentage = 100;
+  }
 
   let { data, error } = await supabase
     .from('tasks')
@@ -147,36 +161,81 @@ export const updateTask = async (
     }
   }
 
-  // Pending 연동 업데이트 (상태 또는 기타 정보 변경 시)
+  // 설명: 연관된 Pending 항목을 await로 동기화하여 완료 처리 직후 목록에 잔존하는 타이밍 문제를 방지합니다
   if (data) {
-    const pendingUpdates: any = {};
-    
-    if (updates.title !== undefined) pendingUpdates.title = updates.title;
-    if (updates.description !== undefined) pendingUpdates.description = updates.description;
-    if (updates.priority !== undefined) pendingUpdates.priority = updates.priority;
-    if (updates.assigned_to !== undefined) pendingUpdates.assigned_to = updates.assigned_to;
-    
-    if (updates.status !== undefined) {
-      let pendingStatus = 'pending';
-      if (updates.status === 'in_progress') pendingStatus = 'in_progress';
-      else if (updates.status === 'completed') pendingStatus = 'completed';
-      else if (updates.status === 'blocked') pendingStatus = 'waiting';
-      else if (updates.status === 'cancelled') pendingStatus = 'cancelled';
+    try {
+      const pendingUpdates: any = {};
 
-      pendingUpdates.status = pendingStatus;
-      pendingUpdates.is_completed = (updates.status === 'completed');
-      pendingUpdates.completed_date = updates.status === 'completed' ? new Date().toISOString().split('T')[0] : null;
-    }
-    
-    if (Object.keys(pendingUpdates).length > 0) {
-      // 비동기로 안전하게 Pending 항목 업데이트 실행 (실패해도 Task 업데이트는 성공 반환)
-      supabase
-        .from('pending_items')
-        .update(pendingUpdates)
-        .eq('related_task_id', taskId)
-        .then(({ error }) => {
-          if (error) console.error('Pending 항목 동기화 실패:', error);
-        });
+      if (updates.title !== undefined) pendingUpdates.title = updates.title;
+      if (updates.description !== undefined) pendingUpdates.description = updates.description;
+      if (updates.priority !== undefined) pendingUpdates.priority = updates.priority;
+      if (updates.assigned_to !== undefined) pendingUpdates.assigned_to = sanitizedUpdates.assigned_to;
+
+      if (sanitizedUpdates.status !== undefined) {
+        let pendingStatus = 'pending';
+        if (sanitizedUpdates.status === 'in_progress') pendingStatus = 'in_progress';
+        else if (sanitizedUpdates.status === 'completed') pendingStatus = 'completed';
+        else if (sanitizedUpdates.status === 'blocked') pendingStatus = 'waiting';
+        else if (sanitizedUpdates.status === 'cancelled') pendingStatus = 'cancelled';
+
+        pendingUpdates.status = pendingStatus;
+        pendingUpdates.is_completed = sanitizedUpdates.status === 'completed';
+        pendingUpdates.completed_date =
+          sanitizedUpdates.status === 'completed' ? new Date().toISOString().split('T')[0] : null;
+      }
+
+      let syncedByRelationCount = 0;
+      if (Object.keys(pendingUpdates).length > 0) {
+        const { data: syncedRows, error: syncError } = await supabase
+          .from('pending_items')
+          .update(pendingUpdates)
+          .eq('related_task_id', taskId)
+          .select('id');
+
+        if (syncError) {
+          console.error('연관 Pending 항목 동기화 실패:', syncError);
+        } else {
+          syncedByRelationCount = syncedRows?.length || 0;
+        }
+      }
+
+      // 설명: 과거 이관 등으로 related_task_id 연결이 누락된 동일 팀/동일 제목 미완료 Pending도 함께 자동 완료 처리합니다
+      if (
+        sanitizedUpdates.status === 'completed' &&
+        syncedByRelationCount === 0 &&
+        data.weekly_update?.team_id
+      ) {
+        const { data: teamPendingRows, error: lookupError } = await supabase
+          .from('pending_items')
+          .select('id, title')
+          .eq('team_id', data.weekly_update.team_id)
+          .eq('is_completed', false);
+
+        if (!lookupError && teamPendingRows && teamPendingRows.length > 0) {
+          const targetNormalizedTitle = normalizeTitleForMatch(data.title);
+          const matchedIds = teamPendingRows
+            .filter((item) => normalizeTitleForMatch(item.title) === targetNormalizedTitle)
+            .map((item) => item.id);
+
+          if (matchedIds.length > 0) {
+            const { error: fallbackSyncError } = await supabase
+              .from('pending_items')
+              .update({
+                status: 'completed',
+                is_completed: true,
+                completed_date: new Date().toISOString().split('T')[0],
+              })
+              .in('id', matchedIds);
+
+            if (fallbackSyncError) {
+              console.error('제목 기반 Pending 자동 완료 동기화 실패:', fallbackSyncError);
+            }
+          }
+        }
+      }
+    } catch (syncException) {
+      // 설명: Pending 동기화 예외가 발생하더라도 기본 Task 수정 결과는 정상 반환합니다
+      console.error('Pending 항목 동기화 중 예외 발생:', syncException);
     }
   }
   
